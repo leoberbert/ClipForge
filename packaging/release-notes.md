@@ -4,6 +4,10 @@ Download `clipforge-<version>-linux-x86_64.AppImage`, mark it executable, and ru
 
 The AppImage needs glibc from Ubuntu 24.04 or newer. Current Fedora releases qualify. If it does not start, run it with `--appimage-extract-and-run`.
 
+## Arch Linux
+
+Download `clipforge-<version>-1-x86_64.pkg.tar.zst` and install it with `sudo pacman -U clipforge-<version>-1-x86_64.pkg.tar.zst`. pacman also installs yt-dlp and FFmpeg; VLC, MPV, and Deno are optional.
+
 ## Windows
 
 Download `clipforge-<version>-windows-x86_64.zip`, extract it, and run `clipforge.exe`. Rust is not required.

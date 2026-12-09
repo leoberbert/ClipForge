@@ -1,0 +1,83 @@
+# Maintainer: Leonardo Berbert <https://github.com/leoberbert>
+#
+# Local build: makepkg -si   (downloads the v<pkgver> tag from GitHub)
+# The Release workflow builds the .pkg.tar.zst from the checked-out source:
+# it places clipforge-<pkgver>.tar.gz (top folder ClipForge-<pkgver>/) next to
+# this file, and makepkg uses that instead of downloading.
+
+pkgname=clipforge
+pkgver=0.1.2
+pkgrel=1
+pkgdesc="Desktop app to select and export an authorized video interval (yt-dlp + FFmpeg)"
+arch=('x86_64' 'aarch64')
+url="https://github.com/leoberbert/ClipForge"
+license=('MIT')
+# The binary links only glibc/libgcc. winit, wgpu and rfd load the window,
+# input, GPU and D-Bus libraries at runtime, so they are listed explicitly.
+depends=(
+  'gcc-libs'
+  'glibc'
+  'dbus'
+  'hicolor-icon-theme'
+  'libglvnd'
+  'libx11'
+  'libxcursor'
+  'libxi'
+  'libxkbcommon'
+  'libxkbcommon-x11'
+  'vulkan-icd-loader'
+  'wayland'
+  'ffmpeg'
+  'yt-dlp'
+)
+optdepends=(
+  'deno: JavaScript runtime recommended by yt-dlp for YouTube'
+  'vlc: preview player with pause, seek and volume'
+  'mpv: preview player'
+  'xdg-desktop-portal: native "Save as" dialog'
+  'pipewire: preview volume control (wpctl)'
+  'libpulse: preview volume control (pactl)'
+)
+makedepends=('cargo')
+options=('!lto' '!debug')
+source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+sha256sums=('SKIP')
+
+_srcdir() {
+  printf '%s\n' "$srcdir/ClipForge-$pkgver"
+}
+
+prepare() {
+  cd "$(_srcdir)"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "$(_srcdir)"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo build --frozen --release
+}
+
+check() {
+  cd "$(_srcdir)"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo test --frozen --release
+}
+
+package() {
+  cd "$(_srcdir)"
+  install -Dm755 target/release/clipforge "$pkgdir/usr/bin/clipforge"
+  install -Dm644 packaging/clipforge.desktop \
+    "$pkgdir/usr/share/applications/clipforge.desktop"
+  local size
+  for size in 48 64 128 256; do
+    install -Dm644 "assets/icons/clipforge-$size.png" \
+      "$pkgdir/usr/share/icons/hicolor/${size}x${size}/apps/clipforge.png"
+  done
+  install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
+  install -Dm644 CHANGELOG.md "$pkgdir/usr/share/doc/$pkgname/CHANGELOG.md"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}
