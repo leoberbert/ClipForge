@@ -134,6 +134,17 @@ fn install_desktop_integration() {
     let Some(data_home) = xdg_data_home() else {
         return;
     };
+    // A distribution package (Arch PKGBUILD, etc.) already installs the
+    // launcher and icons under /usr/share. A per-user copy would shadow the
+    // packaged launcher, so only the AppImage and loose binaries register one.
+    let appimage = std::env::var_os("APPIMAGE").is_some_and(|value| !value.is_empty());
+    if !appimage {
+        let data_dirs = std::env::var("XDG_DATA_DIRS").unwrap_or_default();
+        if system_desktop_entry(&data_dirs).is_some() {
+            remove_own_user_entry(&data_home);
+            return;
+        }
+    }
     let mut changed = false;
     let mut icon_path = None;
     for (size, bytes) in [
@@ -173,6 +184,50 @@ fn install_desktop_integration() {
     };
     if changed || desktop_changed {
         refresh_desktop_cache(&data_home);
+    }
+}
+
+/// Finds `clipforge.desktop` installed system-wide, following the XDG base
+/// directory rules (`XDG_DATA_DIRS`, defaulting to /usr/local/share:/usr/share).
+#[cfg(any(target_os = "linux", test))]
+fn system_desktop_entry(data_dirs: &str) -> Option<PathBuf> {
+    let data_dirs = if data_dirs.trim().is_empty() {
+        "/usr/local/share:/usr/share"
+    } else {
+        data_dirs
+    };
+    data_dirs
+        .split(':')
+        .filter(|dir| dir.starts_with('/'))
+        .map(|dir| {
+            PathBuf::from(dir)
+                .join("applications")
+                .join(format!("{APP_ID}.desktop"))
+        })
+        .find(|path| path.is_file())
+}
+
+/// Removes a launcher that an earlier run of ClipForge wrote to the user's
+/// data directory, if it still points at this executable. Launchers the user
+/// edited are left alone.
+#[cfg(target_os = "linux")]
+fn remove_own_user_entry(data_home: &std::path::Path) {
+    let desktop_path = data_home
+        .join("applications")
+        .join(format!("{APP_ID}.desktop"));
+    let Ok(existing) = std::fs::read_to_string(&desktop_path) else {
+        return;
+    };
+    let Some(executable) = std::env::current_exe()
+        .ok()
+        .and_then(|path| path.into_os_string().into_string().ok())
+    else {
+        return;
+    };
+    let icon = data_home.join(format!("icons/hicolor/256x256/apps/{APP_ID}.png"));
+    let generated = desktop_entry(&executable, &icon.to_string_lossy());
+    if existing == generated && std::fs::remove_file(&desktop_path).is_ok() {
+        refresh_desktop_cache(data_home);
     }
 }
 
@@ -254,6 +309,9 @@ struct App {
     preview_volume: u8,
     history_prompt: Option<HistoryPrompt>,
     cancel_export: Option<watch::Sender<bool>>,
+    /// URL of the video whose export is running, so a finished export only
+    /// clears the form when that same video is still loaded.
+    export_video_url: Option<String>,
     history: Vec<String>,
     selected_format: Option<FormatChoice>,
     output_format: ExportFormat,
@@ -788,6 +846,7 @@ impl App {
                                 self.cancel_export = Some(cancel_tx);
                                 let progress = Arc::new(DownloadProgress::default());
                                 self.progress = Some(progress.clone());
+                                self.export_video_url = Some(video.url.clone());
                                 return iced::Task::perform(
                                     export(
                                         video.url,
@@ -812,6 +871,7 @@ impl App {
             Message::Exported(result) => {
                 self.exporting = false;
                 self.cancel_export = None;
+                let exported_url = self.export_video_url.take();
                 match result {
                     Ok(path) => {
                         self.retry_available = false;
@@ -821,18 +881,20 @@ impl App {
                                 .store(ExportStage::Complete as u8, Ordering::Relaxed);
                             progress.percent.store(100, Ordering::Relaxed);
                         }
-                        self.notice = Some(format!(
-                            "{}: {path}",
-                            if self.language == Language::Portuguese {
-                                "Exportação concluída"
-                            } else {
-                                "Export complete"
-                            }
-                        ));
+                        self.notice = Some(if self.language == Language::Portuguese {
+                            format!(
+                                "Exportação concluída: {path}. Cole outro link para criar um novo clipe."
+                            )
+                        } else {
+                            format!(
+                                "Export complete: {path}. Paste another link to make a new clip."
+                            )
+                        });
                         self.history.retain(|entry| entry != &path);
                         self.history.insert(0, path);
                         self.history.truncate(20);
                         save_history(&self.history);
+                        self.clear_finished_video(exported_url.as_deref());
                     }
                     Err(error) => {
                         let cancelled = error == "Export cancelled.";
@@ -1048,6 +1110,42 @@ impl App {
             }
         }
         iced::Task::none()
+    }
+
+    /// Returns the Create page to its empty state after a successful export so
+    /// the next link can be pasted right away (issue #3).
+    ///
+    /// The output folder and format are kept as preferences: the hidden
+    /// destination still holds the chosen folder, and the next `Loaded`
+    /// replaces only the file name with the new title. Nothing is cleared if
+    /// the user already loaded another video while the export was running, and
+    /// a link typed (or being loaded) during the export is left in the field.
+    fn clear_finished_video(&mut self, exported_url: Option<&str>) {
+        let Some(exported_url) = exported_url else {
+            return;
+        };
+        if self
+            .video
+            .as_ref()
+            .is_none_or(|video| video.url != exported_url)
+        {
+            return;
+        }
+        let url = self.url.trim();
+        if !self.loading && (url.is_empty() || url == exported_url) {
+            self.url.clear();
+            self.pending_url_start = None;
+        }
+        self.video = None;
+        self.start.clear();
+        self.end.clear();
+        self.selected_format = None;
+        self.thumbnail = None;
+        self.thumbnail_pending = false;
+        // Ignore a thumbnail download that is still in flight for the old video.
+        self.thumbnail_generation = self.thumbnail_generation.wrapping_add(1);
+        self.progress = None;
+        self.retry_available = false;
     }
 
     fn t<'a>(&self, english: &'a str, portuguese: &'a str) -> &'a str {
@@ -2965,6 +3063,11 @@ async fn open_web_page(url: &'static str) -> Result<(), String> {
 }
 
 fn history_file() -> Option<PathBuf> {
+    // Unit tests drive `App::update`, which saves history; keep them away from
+    // the real user state (e.g. when `makepkg` runs `check()`).
+    if cfg!(test) {
+        return None;
+    }
     Some(state_dir()?.join("history.json"))
 }
 
@@ -5224,6 +5327,25 @@ Sink Input #18
         );
     }
 
+    // XDG_DATA_DIRS is a Unix-style colon-separated list; Windows drive paths
+    // (C:\...) cannot be expressed in it, so this test only applies on Linux.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn finds_a_packaged_desktop_entry_in_xdg_data_dirs() {
+        let root = tempfile::tempdir().unwrap();
+        let empty = root.path().join("empty");
+        let share = root.path().join("share");
+        std::fs::create_dir_all(share.join("applications")).unwrap();
+        std::fs::create_dir_all(&empty).unwrap();
+        let dirs = format!("{}:relative:{}", empty.display(), share.display());
+        assert!(system_desktop_entry(&dirs).is_none());
+        std::fs::write(share.join("applications/clipforge.desktop"), b"x").unwrap();
+        assert_eq!(
+            system_desktop_entry(&dirs),
+            Some(share.join("applications/clipforge.desktop"))
+        );
+    }
+
     #[test]
     fn output_name_follows_the_new_video_and_format_but_keeps_the_folder() {
         assert_eq!(
@@ -5260,6 +5382,115 @@ Sink Input #18
         ))));
         assert_eq!(app.destination, "/home/u/Videos/Custom name.mp4");
     }
+
+    fn exporting_app(url: &str) -> App {
+        App {
+            url: url.into(),
+            video: Some(test_video(url, "First")),
+            start: "00:00:10".into(),
+            end: "00:00:40".into(),
+            destination: "/home/u/Clips/First.mp3".into(),
+            output_format: ExportFormat::Mp3,
+            selected_format: Some(FormatChoice {
+                id: "137".into(),
+                label: "1080p · Full HD".into(),
+            }),
+            thumbnail: Some(Handle::from_bytes(vec![0_u8; 4])),
+            thumbnail_generation: 7,
+            exporting: true,
+            export_video_url: Some(url.into()),
+            progress: Some(Arc::new(DownloadProgress::default())),
+            ..App::default()
+        }
+    }
+
+    #[test]
+    fn finished_export_clears_the_previous_video() {
+        let mut app = exporting_app("https://www.youtube.com/watch?v=first");
+        let _ = app.update(Message::Exported(Ok("/home/u/Clips/First.mp3".into())));
+        assert!(!app.exporting);
+        assert!(app.url.is_empty());
+        assert!(app.video.is_none());
+        assert!(app.start.is_empty() && app.end.is_empty());
+        assert!(app.selected_format.is_none());
+        assert!(app.thumbnail.is_none());
+        assert_eq!(app.thumbnail_generation, 8);
+        assert!(app.progress.is_none());
+        assert!(!app.retry_available);
+        assert!(app.export_video_url.is_none());
+        assert!(
+            app.notice
+                .as_deref()
+                .is_some_and(|notice| notice.contains("/home/u/Clips/First.mp3"))
+        );
+        assert_eq!(
+            app.history.first().map(String::as_str),
+            Some("/home/u/Clips/First.mp3")
+        );
+    }
+
+    #[test]
+    fn next_video_after_a_finished_export_keeps_the_folder_and_format() {
+        let mut app = exporting_app("https://www.youtube.com/watch?v=first");
+        let _ = app.update(Message::Exported(Ok("/home/u/Clips/First.mp3".into())));
+        let _ = app.update(Message::Loaded(Ok(test_video(
+            "https://www.youtube.com/watch?v=second",
+            "Second",
+        ))));
+        assert_eq!(app.output_format, ExportFormat::Mp3);
+        assert_eq!(
+            PathBuf::from(&app.destination),
+            PathBuf::from("/home/u/Clips/Second.mp3")
+        );
+        assert_eq!(app.start, "00:00:00");
+        assert_eq!(app.end, format_time(60));
+    }
+
+    #[test]
+    fn failed_export_keeps_the_form_for_a_retry() {
+        let mut app = exporting_app("https://www.youtube.com/watch?v=first");
+        let _ = app.update(Message::Exported(Err("network down".into())));
+        assert!(app.video.is_some());
+        assert_eq!(app.start, "00:00:10");
+        assert!(app.retry_available);
+    }
+
+    #[test]
+    fn cancelled_export_keeps_the_form() {
+        let mut app = exporting_app("https://www.youtube.com/watch?v=first");
+        let _ = app.update(Message::Exported(Err("Export cancelled.".into())));
+        assert!(app.video.is_some());
+        assert_eq!(app.end, "00:00:40");
+        assert!(!app.retry_available);
+    }
+
+    #[test]
+    fn finished_export_keeps_a_video_loaded_during_the_export() {
+        let mut app = exporting_app("https://www.youtube.com/watch?v=first");
+        let _ = app.update(Message::Loaded(Ok(test_video(
+            "https://www.youtube.com/watch?v=second",
+            "Second",
+        ))));
+        app.url = "https://www.youtube.com/watch?v=second".into();
+        let _ = app.update(Message::Exported(Ok("/home/u/Clips/First.mp3".into())));
+        assert_eq!(
+            app.video.as_ref().map(|video| video.title.as_str()),
+            Some("Second")
+        );
+        assert_eq!(app.url, "https://www.youtube.com/watch?v=second");
+    }
+
+    #[test]
+    fn finished_export_keeps_a_link_typed_during_the_export() {
+        let mut app = exporting_app("https://www.youtube.com/watch?v=first");
+        let _ = app.update(Message::UrlChanged(
+            "https://www.youtube.com/watch?v=second".into(),
+        ));
+        let _ = app.update(Message::Exported(Ok("/home/u/Clips/First.mp3".into())));
+        assert!(app.video.is_none());
+        assert_eq!(app.url, "https://www.youtube.com/watch?v=second");
+    }
+
     fn test_video(url: &str, title: &str) -> VideoInfo {
         VideoInfo {
             url: url.into(),

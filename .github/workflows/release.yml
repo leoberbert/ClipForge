@@ -93,6 +93,46 @@ jobs:
           path: clipforge-*-linux-x86_64.AppImage
           if-no-files-found: error
 
+  arch:
+    name: Arch Linux package
+    needs: version
+    runs-on: ubuntu-24.04
+    container: archlinux:base-devel
+    timeout-minutes: 45
+    steps:
+      # git must exist before checkout so the job gets a real repository
+      # for `git archive`.
+      - name: Install git
+        run: pacman -Syu --noconfirm --needed git
+      - uses: actions/checkout@v5
+      - name: Build the pacman package
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.version.outputs.number }}
+        run: |
+          set -eu
+          version="$RELEASE_VERSION"
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          cd packaging/arch
+          # The release tag may not exist yet, so build from this checkout:
+          # makepkg uses a local source tarball instead of downloading it.
+          sed -i "s/^pkgver=.*/pkgver=${version}/" PKGBUILD
+          git -C "$GITHUB_WORKSPACE" archive --format=tar.gz \
+            --prefix="ClipForge-${version}/" \
+            -o "$PWD/clipforge-${version}.tar.gz" HEAD
+          # makepkg refuses to run as root; install dependencies first.
+          . ./PKGBUILD
+          pacman -S --noconfirm --needed "${depends[@]}" "${makedepends[@]}"
+          useradd -m builder
+          chown -R builder: .
+          su builder -c "makepkg --noconfirm --cleanbuild"
+          ls -l ./*.pkg.tar.zst
+      - uses: actions/upload-artifact@v7
+        with:
+          name: arch-package
+          path: packaging/arch/clipforge-*.pkg.tar.zst
+          if-no-files-found: error
+
   windows:
     name: Windows x86_64
     needs: version
@@ -124,7 +164,7 @@ jobs:
 
   publish:
     name: Publish
-    needs: [version, linux, windows]
+    needs: [version, linux, arch, windows]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
