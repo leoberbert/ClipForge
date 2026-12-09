@@ -5327,6 +5327,9 @@ Sink Input #18
         );
     }
 
+    // XDG_DATA_DIRS is a Unix-style colon-separated list; Windows drive paths
+    // (C:\...) cannot be expressed in it, so this test only applies on Linux.
+    #[cfg(target_os = "linux")]
     #[test]
     fn finds_a_packaged_desktop_entry_in_xdg_data_dirs() {
         let root = tempfile::tempdir().unwrap();
